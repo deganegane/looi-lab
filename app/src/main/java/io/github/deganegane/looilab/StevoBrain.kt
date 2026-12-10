@@ -53,6 +53,7 @@ class StevoBrain(
     private val onExpression: (Expr) -> Unit = {},
 ) {
     companion object {
+        const val EVO_CHAT = "https://evo-x2.tailf9b5c0.ts.net"
         const val MODEL = "models/gemini-3.8-live"
         /** Thinks before it answers: smarter, a little slower. */
         const val MODEL_SMART = "models/gemini-3.8-live-extended-thinking"
@@ -258,6 +259,32 @@ class StevoBrain(
     var groqModel: String
         get() = prefs.getString("groqModel", "openai/gpt-oss-120b")?.takeIf { it.isNotBlank() } ?: "openai/gpt-oss-120b"
         set(v) = prefs.edit().putString("groqModel", v.trim()).apply()
+
+    /**
+     * How Stevo reaches the EVO-X2: "chat" is the EVO Chat server (the same one the EVO app uses: its model,
+     * internet search, memory and voice, over HTTPS with a password, no Tailscale), "ollama" is Ollama directly.
+     */
+    var evoVia: String
+        get() = prefs.getString("evoVia", "chat") ?: "chat"
+        set(v) = prefs.edit().putString("evoVia", v).apply()
+    var evoChatUrl: String
+        get() = prefs.getString("evoChatUrl", EVO_CHAT)?.takeIf { it.isNotBlank() } ?: EVO_CHAT
+        set(v) = prefs.edit().putString("evoChatUrl", v.trim()).apply()
+    /** Kept on the phone only; the server answers with a cookie that is kept too. */
+    var evoPassword: String
+        get() = prefs.getString("evoPassword", "") ?: ""
+        set(v) = prefs.edit().putString("evoPassword", v.trim()).remove("evoCookie").apply()
+    var evoCookie: String
+        get() = prefs.getString("evoCookie", "") ?: ""
+        set(v) = prefs.edit().putString("evoCookie", v).apply()
+    /** The EVO's own memory about the owner (shared with the EVO app). */
+    var evoMemory: Boolean
+        get() = prefs.getBoolean("evoMemory", true)
+        set(v) = prefs.edit().putBoolean("evoMemory", v).apply()
+    /** Let the model think before it answers: smarter, but seconds of silence. */
+    var evoThink: Boolean
+        get() = prefs.getBoolean("evoThink", false)
+        set(v) = prefs.edit().putBoolean("evoThink", v).apply()
 
     /** Ollama on the EVO-X2 at home: big models, free, no quota, needs the home Wi-Fi. */
     var ollamaUrl: String

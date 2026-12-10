@@ -296,6 +296,7 @@ class LocalBrain(
 
     /** Starts loading the chat model on the EVO-X2 and keeps it there, so the first answer is quick. Fire and forget. */
     fun ollamaWarm() {
+        if (viaChat) { chatVoiceWarm(); return }
         io.launch {
             runCatching {
                 val body = JSONObject().put("model", brain.ollamaModel).put("keep_alive", -1).toString().toRequestBody("application/json".toMediaType())
@@ -350,6 +351,142 @@ class LocalBrain(
             }
         }
     }.flowOn(Dispatchers.IO)
+
+    // ------------------------------------------------------------------ the EVO Chat server on the EVO-X2
+    // The same server the EVO app talks to: whichever model is active there thinks, it searches the internet,
+    // remembers and speaks. HTTPS with a password, so the phone needs no Tailscale.
+
+    /** True when the EVO-X2 is reached through the EVO Chat server instead of Ollama. */
+    val viaChat: Boolean get() = brain.evoVia == "chat"
+    @Volatile private var evoJob: String? = null
+    private val json = "application/json".toMediaType()
+
+    private fun chatBase(): String {
+        var u = brain.evoChatUrl.trim().trimEnd('/')
+        if (!u.startsWith("http://") && !u.startsWith("https://")) u = "https://$u"
+        return u
+    }
+
+    /** Signs in with the saved password and keeps the cookie. Null when it worked, otherwise why not. */
+    private fun chatLogin(http: OkHttpClient): String? {
+        if (brain.evoPassword.isBlank()) return "upiši lozinku za EVO (Postavke → Mozak)"
+        return runCatching {
+            http.newCall(Request.Builder().url("${chatBase()}/api/login")
+                .post(JSONObject().put("password", brain.evoPassword).toString().toRequestBody(json)).build()).execute().use { r ->
+                val cookie = r.headers("Set-Cookie").firstOrNull { it.startsWith("evo_token=") }?.substringBefore(';')
+                when {
+                    cookie != null -> { brain.evoCookie = cookie; null }
+                    r.code == 401 || r.code == 403 -> "lozinka za EVO nije točna (Postavke → Mozak)"
+                    r.code == 429 -> "previše pokušaja prijave, pričekaj 5 minuta"
+                    r.isSuccessful -> null // a server without a password
+                    else -> "prijava na EVO nije uspjela (${r.code})"
+                }
+            }
+        }.getOrElse { "EVO se ne javlja" }
+    }
+
+    /** A request to the EVO Chat server; signs in (again) when the server asks for it. The caller closes the response. */
+    private fun chatCall(http: OkHttpClient, make: () -> Request.Builder): okhttp3.Response {
+        fun send() = http.newCall(make().apply { brain.evoCookie.takeIf { it.isNotBlank() }?.let { header("Cookie", it) } }.build()).execute()
+        val r = send()
+        if (r.code != 401) return r
+        r.close()
+        chatLogin(http)?.let { error("⚠ EVO: $it") }
+        return send()
+    }
+
+    class EvoModel(val id: String, val name: String)
+    class EvoState(val current: String, val status: String, val models: List<EvoModel>) {
+        val currentName: String get() = models.firstOrNull { it.id == current }?.name ?: current
+    }
+
+    /** What the EVO Chat server is running, or the reason it cannot be asked. Blocks for a few seconds at most. */
+    fun chatState(): Result<EvoState> = runCatching {
+        chatCall(quickHttp) { Request.Builder().url("${chatBase()}/api/models") }.use { r ->
+            if (!r.isSuccessful) error("⚠ EVO: ${r.code}")
+            val o = JSONObject(r.body?.string().orEmpty())
+            val arr = o.optJSONArray("models") ?: JSONArray()
+            EvoState(o.optString("current"), o.optString("status"),
+                (0 until arr.length()).map { arr.getJSONObject(it).let { m -> EvoModel(m.optString("id"), m.optString("name")) } })
+        }
+    }
+
+    /** Asks the EVO Chat server to load another model. */
+    fun chatSwitch(id: String): Boolean = runCatching {
+        chatCall(quickHttp) { Request.Builder().url("${chatBase()}/api/switch").post(JSONObject().put("id", id).toString().toRequestBody(json)) }.use { it.isSuccessful }
+    }.getOrDefault(false)
+
+    /** Is the EVO-X2 there, by whichever way is chosen? [cold]: the model is still loading. [why]: set when it cannot be used. */
+    class EvoCheck(val ok: Boolean, val cold: Boolean, val model: String, val why: String = "")
+    fun evoCheck(): EvoCheck {
+        if (!viaChat) {
+            val models = ollamaModels() ?: return EvoCheck(false, false, brain.ollamaModel)
+            return EvoCheck(true, ollamaLoaded() == false, brain.ollamaModel)
+        }
+        val st = chatState().getOrElse { return EvoCheck(false, false, "", it.message.orEmpty().takeIf { m -> m.startsWith("⚠") }.orEmpty()) }
+        return EvoCheck(true, st.status == "loading", st.currentName)
+    }
+
+    /** The reply from the EVO Chat server, streamed token by token. [web]: let it look things up on the internet. */
+    private fun chatStream(text: String, image: ByteArray?, web: Boolean): Flow<String> = flow {
+        val messages = JSONArray().put(JSONObject().put("role", "system").put("content", persona()))
+        history.takeLast(16).forEach { (u, a) ->
+            messages.put(JSONObject().put("role", "user").put("content", u)); messages.put(JSONObject().put("role", "assistant").put("content", a))
+        }
+        messages.put(JSONObject().put("role", "user").put("content",
+            if (image == null) text else JSONArray()
+                .put(JSONObject().put("type", "text").put("text", text))
+                .put(JSONObject().put("type", "image_url").put("image_url",
+                    JSONObject().put("url", "data:image/jpeg;base64," + Base64.encodeToString(image, Base64.NO_WRAP))))))
+        val body = JSONObject().put("messages", messages).put("stream", true).put("temperature", 0.7)
+            .put("web", web).put("agent", false).put("memory", brain.evoMemory)
+        if (!brain.evoThink) body.put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
+        val id = chatCall(ollamaHttp) { Request.Builder().url("${chatBase()}/api/gen").post(body.toString().toRequestBody(json)) }.use { r ->
+            val txt = r.body?.string().orEmpty()
+            if (!r.isSuccessful) error("⚠ EVO: " + (runCatching { JSONObject(txt).getJSONObject("error").getString("message") }.getOrDefault("${r.code}")).take(120))
+            JSONObject(txt).getString("id")
+        }
+        evoJob = id
+        try {
+            chatCall(ollamaHttp) { Request.Builder().url("${chatBase()}/api/gen/$id?from=0") }.use { r ->
+                if (!r.isSuccessful) error("⚠ EVO: ${r.code}")
+                val src = r.body!!.source()
+                while (true) {
+                    val line = src.readUtf8Line() ?: break
+                    if (line.startsWith("event: end")) break
+                    if (!line.startsWith("data:")) continue
+                    val o = runCatching { JSONObject(line.substring(5).trim()) }.getOrNull() ?: continue
+                    o.optJSONObject("error")?.let { error("⚠ EVO: ${it.optString("message").take(120)}") }
+                    if (o.has("evo_tool")) brain.log("🔧 ${o.opt("evo_tool").toString().take(80)}")
+                    val piece = o.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")?.optString("content", "").orEmpty()
+                    if (piece.isNotEmpty() && piece != "null") emit(piece)
+                }
+            }
+        } finally { evoJob = null }
+    }.flowOn(Dispatchers.IO)
+
+    /** Tells the server to stop a reply nobody is listening to any more. */
+    private fun chatStopJob() {
+        val id = evoJob ?: return
+        evoJob = null
+        io.launch { runCatching { chatCall(quickHttp) { Request.Builder().url("${chatBase()}/api/gen/$id/stop").post("{}".toRequestBody(json)) }.close() } }
+    }
+
+    /** The voice service on the EVO-X2 starts on demand and takes about half a minute; until then the phone speaks. */
+    @Volatile private var chatVoiceReady = false
+    private var chatVoiceWarming: Job? = null
+    fun chatVoiceWarm() {
+        if (!viaChat || !brain.evoVoice || chatVoiceReady || chatVoiceWarming?.isActive == true) return
+        chatVoiceWarming = io.launch {
+            repeat(30) {
+                val ready = runCatching {
+                    chatCall(quickHttp) { Request.Builder().url("${chatBase()}/api/tts/warm") }.use { r -> r.isSuccessful && JSONObject(r.body?.string().orEmpty()).optBoolean("ready") }
+                }.getOrDefault(false)
+                if (ready) { chatVoiceReady = true; evoVoiceOff = false; return@launch }
+                delay(3_000)
+            }
+        }
+    }
 
     // ------------------------------------------------------------------ Gemini Nano (built into the phone)
 
@@ -477,7 +614,7 @@ class LocalBrain(
         Other tags you can use when it fits: [photo] takes a photo, [light_on] and [light_off] switch your lamp,
         [remember: one short fact] saves something important about the person (their name first of all).
         Tags are acted on and never spoken. Example: [happy][nod] Naravno, baš sam dobro!
-    """.trimIndent() + (if (!brain.canSearch) "" else """
+    """.trimIndent() + (if (!brain.canSearch && !(ollama && viaChat)) "" else """
 
         You can look things up on the internet. When the answer needs anything current or something you are not sure of
         (weather, news, sports results, prices, opening hours, dates of events, facts about people or places), answer ONLY
@@ -494,7 +631,9 @@ class LocalBrain(
         running = true; errorsInRow = 0; lastHeard = System.currentTimeMillis(); evoVoiceOff = false
         history.clear()
         brain.beginExternal()
-        brain.log(if (ollama) "· ${brain.name} razmišlja na EVO-X2 (${brain.ollamaModel}, za gledanje ${brain.ollamaVisionModel})"
+        if (viaChat) chatVoiceWarm()
+        brain.log(if (ollama && viaChat) "· ${brain.name} razmišlja na EVO-X2 (EVO Chat: model, internet, pamćenje i glas s EVO-a)"
+            else if (ollama) "· ${brain.name} razmišlja na EVO-X2 (${brain.ollamaModel}, za gledanje ${brain.ollamaVisionModel})"
             else if (groq) "· ${brain.name} razmišlja preko Groqa (${brain.groqModel})" else "· ${brain.name} razmišlja na mobitelu (${if (nanoMode) "Gemini Nano" else MODEL_NAME})")
         if (tts == null) tts = TextToSpeech(context) { status ->
             ttsReady = status == TextToSpeech.SUCCESS
@@ -547,7 +686,7 @@ class LocalBrain(
         if (!running) return
         running = false
         main.post { runCatching { recognizer?.cancel(); recognizer?.destroy() }; recognizer = null }
-        runCatching { tts?.stop() }; stopEvoVoice(); speaking.set(0); generating = false
+        runCatching { tts?.stop() }; stopEvoVoice(); chatStopJob(); speaking.set(0); generating = false
         main.postDelayed({ hush(false) }, 400) // after the recognizer's last chime
         val job = thinking
         if (groq || ollama || nanoMode) job?.cancel()
@@ -657,12 +796,13 @@ class LocalBrain(
                 var image: ByteArray? = null
                 if (ollama && followUp == null && wantsToSee(text)) {
                     image = frameNow()
-                    if (image != null) { face.flash(Expr.CURIOUS); brain.log("👁 gleda (${brain.ollamaVisionModel})") }
+                    if (image != null) { face.flash(Expr.CURIOUS); brain.log(if (viaChat) "👁 gleda" else "👁 gleda (${brain.ollamaVisionModel})") }
                     else brain.log("· kamera nije upaljena (Postavke → Kamera: \"Stevo vidi\" ili praćenje lica)")
                 }
                 val input = followUp ?: text
                 val chunks: Flow<String> =
-                    if (ollama) ollamaStream(input, image)
+                    if (ollama && viaChat) chatStream(input, image, web = followUp != null)
+                    else if (ollama) ollamaStream(input, image)
                     else if (groq) groqStream(input)
                     else if (nanoMode) nano.generateContentStream(nanoPrompt(input)).map { it.candidates.firstOrNull()?.text ?: "" }
                     else conversation!!.sendMessageAsync(input).map { it.toString() }
@@ -677,7 +817,7 @@ class LocalBrain(
                     if (groq && why.startsWith("⚠")) { generating = false; main.post { stop(why) }; return@launch }
                     if (ollama) {
                         generating = false
-                        val msg = if (why.startsWith("⚠")) why else "⚠ EVO-X2 se ne javlja (${why.take(60)}). Je li upaljen i je li Tailscale uključen na mobitelu?"
+                        val msg = if (why.startsWith("⚠")) why else if (viaChat) "⚠ EVO-X2 se ne javlja (${why.take(60)}). Je li upaljen?" else "⚠ EVO-X2 se ne javlja (${why.take(60)}). Je li upaljen i je li Tailscale uključen na mobitelu?"
                         main.post { stop(msg) }; return@launch
                     }
                     brain.log("⚠ Model: ${why.take(100)}")
@@ -689,6 +829,11 @@ class LocalBrain(
             if (query != null && running) {
                 brain.log("🔎 $query")
                 face.flash(Expr.CURIOUS); onExpression(Expr.CURIOUS)
+                if (ollama && viaChat) {
+                    answer(text, "Look this up on the internet now: \"$query\". Then answer what I asked: \"$text\". " +
+                        "Speak naturally, in one to three short sentences, no links, no [search] tag.")
+                    return@launch
+                }
                 val found = withContext(Dispatchers.IO) { Search.run(brain, query) }
                 if (!running) { generating = false; return@launch }
                 val next = if (found.text != null)
@@ -755,7 +900,7 @@ class LocalBrain(
 
     /** Set when the EVO-X2 voice failed in this conversation: the phone speaks until the next one. */
     @Volatile private var evoVoiceOff = false
-    private val useEvoVoice: Boolean get() = brain.evoVoice && brain.voiceUrl.isNotBlank() && !evoVoiceOff
+    private val useEvoVoice: Boolean get() = brain.evoVoice && !evoVoiceOff && (if (viaChat) chatVoiceReady else brain.voiceUrl.isNotBlank())
     private var voiceQueue = Channel<Pair<String, Deferred<ByteArray?>>>(Channel.UNLIMITED)
     private var player: Job? = null
     @Volatile private var track: AudioTrack? = null
@@ -774,7 +919,8 @@ class LocalBrain(
     /** The sentence as a WAV from the EVO-X2, or null. Blocks. */
     private fun fetchVoice(text: String, http: OkHttpClient = voiceHttp): ByteArray? = runCatching {
         val body = JSONObject().put("text", text).put("speed", brain.speed.toDouble()).toString().toRequestBody("application/json".toMediaType())
-        http.newCall(Request.Builder().url("${voiceBase()}/tts").post(body).build()).execute().use { r ->
+        (if (viaChat) chatCall(http) { Request.Builder().url("${chatBase()}/api/tts").post(body) }
+        else http.newCall(Request.Builder().url("${voiceBase()}/tts").post(body).build()).execute()).use { r ->
             if (r.isSuccessful) r.body?.bytes() else null
         }
     }.getOrNull()
@@ -789,6 +935,7 @@ class LocalBrain(
                 if (bytes == null) {
                     if (!evoVoiceOff) brain.log("· glas s EVO-X2 ne odgovara, govorim glasom mobitela")
                     evoVoiceOff = true
+                    if (viaChat) { chatVoiceReady = false; chatVoiceWarm() } // it may have been switched off; start it again for later
                     sayOnPhone(text)
                     continue
                 }
@@ -837,10 +984,17 @@ class LocalBrain(
     /** For the settings page: says a test sentence with the EVO-X2 voice. */
     fun testEvoVoice(done: (String) -> Unit) {
         io.launch {
+            if (viaChat && !chatVoiceReady) {
+                main.post { done("Palim glas na EVO-X2 (do minute)…") }
+                chatVoiceWarm()
+                var waited = 0
+                while (!chatVoiceReady && waited++ < 90) delay(1_000)
+                if (!chatVoiceReady) { main.post { done("✗ Glas na EVO-X2 se nije upalio. Je li EVO upaljen i lozinka točna?") }; return@launch }
+            }
             val t0 = System.currentTimeMillis()
             val wav = fetchVoice("Bok! Ja sam ${brain.name}. Ovako zvučim s tvog EVO-X2.", voiceTestHttp)
             val took = (System.currentTimeMillis() - t0) / 1000.0
-            if (wav == null) { main.post { done("✗ Glas s EVO-X2 se ne javlja (${voiceBase()}) nakon %.0f s. Radi li stevo-voice u Dockeru i je li otvoren port 8002?".format(took)) }; return@launch }
+            if (wav == null) { main.post { done((if (viaChat) "✗ Glas s EVO-X2 se ne javlja nakon %.0f s." else "✗ Glas s EVO-X2 se ne javlja (${voiceBase()}) nakon %.0f s. Radi li stevo-voice i je li otvoren port 8002?").format(took)) }; return@launch }
             main.post {
                 done("✓ Radi. Rečenica gotova za %.1f s.".format(took) +
                     if (took > 6) " To je presporo za razgovor (Stevo čeka najviše 8 s, pa govori glasom mobitela)." else "")

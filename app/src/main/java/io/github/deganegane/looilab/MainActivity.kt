@@ -135,21 +135,21 @@ class MainActivity : ComponentActivity() {
         checkingEvo = true
         face.flash(Expr.THINKING)
         lifecycleScope.launch {
-            val models = withContext(Dispatchers.IO) { local.ollamaModels() }
-            val loaded = if (models != null) withContext(Dispatchers.IO) { local.ollamaLoaded() } else null
+            val evo = withContext(Dispatchers.IO) { local.evoCheck() }
             checkingEvo = false
-            if (models != null && loaded == false) {
+            if (evo.ok && evo.cold) {
                 // A cold model takes a while to come off the disk; say so, and start loading it now.
                 local.ollamaWarm()
-                face.say("Budim mozak na EVO-X2, prvi odgovor može potrajati do dvije minute")
-                ble.note("··", "EVO-X2 učitava ${brain.ollamaModel}")
+                face.say("Budim mozak na EVO-X2, prvi odgovor može potrajati")
+                ble.note("··", "EVO-X2 učitava ${evo.model}")
             }
-            val why = if (viaGemini) "Gemini nije dostupan" else "EVO-X2 se ne javlja"
+            if (!evo.ok && evo.why.isNotEmpty()) ble.note("!!", evo.why)
+            val why = if (viaGemini) "Gemini nije dostupan" else if (evo.why.isNotEmpty()) evo.why.removePrefix("⚠ ").replaceFirstChar { it.uppercase() } else "EVO-X2 se ne javlja"
             when {
-                models != null -> { if (viaGemini) face.say("Gemini nije dostupan, razmišljam na EVO-X2"); local.start(useOllama = true) }
+                evo.ok -> { if (viaGemini) face.say("Gemini nije dostupan, razmišljam na EVO-X2"); local.start(useOllama = true) }
                 brain.groqKey.isNotBlank() -> { face.say("$why, prelazim na Groq"); local.start(useGroq = true) }
                 local.ready -> { face.say("$why, razmišljam sam"); local.start() }
-                else -> face.say("EVO-X2 se ne javlja")
+                else -> face.say(if (evo.why.isNotEmpty()) why else "EVO-X2 se ne javlja")
             }
         }
     }

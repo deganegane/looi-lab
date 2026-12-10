@@ -540,6 +540,29 @@ private fun CameraPage(brain: StevoBrain, a: SettingsActions) {
     }
 }
 
+/** The model the EVO Chat server runs; picking another one loads it there. */
+@Composable
+private fun ChatModelPicker(info: LocalBrain.EvoState, onPick: (String) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxWidth()) {
+        OutlinedTextField(
+            info.currentName, {}, readOnly = true, singleLine = true, label = { Text("Model") },
+            trailingIcon = { Icon(Icons.Rounded.ArrowDropDown, contentDescription = null) },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Box(Modifier.matchParentSize().clickable { open = true })
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            info.models.forEach { m ->
+                DropdownMenuItem(
+                    text = { Text(m.name) },
+                    onClick = { open = false; if (m.id != info.current) onPick(m.id) },
+                    trailingIcon = if (m.id == info.current) ({ Icon(Icons.Rounded.Check, contentDescription = null) }) else null,
+                )
+            }
+        }
+    }
+}
+
 /** A model chosen from the list on the EVO-X2; typed by hand while the list is not there. */
 @Composable
 private fun ModelPicker(label: String, value: String, options: List<String>?, onPick: (String) -> Unit) {
@@ -593,7 +616,7 @@ private fun GeminiPage(brain: StevoBrain, local: LocalBrain, a: SettingsActions)
         }
         Hint(
             when (mode) {
-                "ollama" -> "Veliki modeli na tvom EVO-X2: besplatno, bez kvote, dobar hrvatski. Radi svugdje preko Tailscalea; kad EVO-X2 ne odgovara, prelazi na Groq ili model na mobitelu."
+                "ollama" -> "Modeli na tvom EVO-X2: besplatno, bez kvote, dobar hrvatski. Kad EVO-X2 ne odgovara, prelazi na Groq ili model na mobitelu."
                 "gemini" -> "Gemini Live: najprirodniji glas i najpametniji, ali treba internet i ima kvotu."
                 "groq" -> "Veliki otvoreni model preko Groqa: besplatno, pametno, dobar hrvatski. Govori glasom mobitela."
                 "local" -> "Model na samom mobitelu: besplatno i bez kvote. Sporiji, ravniji glas, manje pametan."
@@ -621,8 +644,61 @@ private fun GeminiPage(brain: StevoBrain, local: LocalBrain, a: SettingsActions)
             delay(5_000)
         }
     }
+    var via by remember { mutableStateOf(brain.evoVia) }
+    var chatUrl by remember { mutableStateOf(brain.evoChatUrl) }
+    var chatPass by remember { mutableStateOf(brain.evoPassword) }
+    var chatMem by remember { mutableStateOf(brain.evoMemory) }
+    var chatThink by remember { mutableStateOf(brain.evoThink) }
+    var chatInfo by remember { mutableStateOf<LocalBrain.EvoState?>(null) }
+    var chatNote by remember { mutableStateOf("") }
+    var chatAsk by remember { mutableIntStateOf(0) }
+    val viaChat = via == "chat"
+    LaunchedEffect(via, chatUrl, chatPass, chatAsk) {
+        if (!viaChat) return@LaunchedEffect
+        delay(500) // let the address and the password settle while they are typed
+        // Keep asking: a model that is loading becomes ready, the EVO-X2 may come up later.
+        while (true) {
+            val r = withContext(Dispatchers.IO) { local.chatState() }
+            chatInfo = r.getOrNull()
+            chatNote = r.exceptionOrNull()?.let { e -> e.message?.takeIf { it.startsWith("⚠") } ?: "⚠ EVO-X2 se ne javlja. Je li upaljen?" }.orEmpty()
+            if (chatInfo?.status == "ready") break
+            delay(4_000)
+        }
+    }
     AppCard {
-        CardTitle("EVO-X2 (Ollama)")
+        CardTitle("EVO-X2")
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+            listOf("chat" to "EVO Chat", "ollama" to "Ollama").forEachIndexed { i, (value, label) ->
+                SegmentedButton(selected = via == value, onClick = { via = value; brain.evoVia = value },
+                    shape = SegmentedButtonDefaults.itemShape(i, 2)) { Text(label) }
+            }
+        }
+        Hint(if (viaChat) "Isto što koristi tvoja EVO aplikacija: njen model, pretraživanje interneta, pamćenje i glas. Radi s bilo koje mreže, bez Tailscalea."
+            else "Izravno na Ollamu na EVO-X2. Treba Tailscale na mobitelu.")
+        if (viaChat) {
+            OutlinedTextField(chatUrl, { chatUrl = it; brain.evoChatUrl = it }, singleLine = true, label = { Text("Adresa") },
+                placeholder = { Text(StevoBrain.EVO_CHAT) }, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(chatPass, { chatPass = it; brain.evoPassword = it }, singleLine = true, label = { Text("Lozinka (ista kao za EVO aplikaciju)") },
+                visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+            val info = chatInfo
+            if (info != null) {
+                ChatModelPicker(info) { id ->
+                    scope.launch { withContext(Dispatchers.IO) { local.chatSwitch(id) }; delay(800); chatAsk++ }
+                }
+                Text(when (info.status) {
+                    "ready" -> "✓ Spojen. Razmišlja ${info.currentName}."
+                    "loading" -> "Spojen. ${info.currentName} se učitava…"
+                    else -> "Spojen, ali model nije pokrenut (${info.status})."
+                }, style = MaterialTheme.typography.bodySmall)
+            } else if (chatNote.isNotEmpty()) Text(chatNote, style = MaterialTheme.typography.bodySmall)
+            else Text("Provjeravam…", style = MaterialTheme.typography.bodySmall)
+            SwitchRow("Pamćenje EVO-a", "Ono što EVO već zna o tebi iz EVO aplikacije. Stevino vlastito pamćenje radi uz to.", chatMem) { chatMem = it; brain.evoMemory = it }
+            SwitchRow("Razmišlja prije odgovora", "Pametniji odgovori, ali nekoliko sekundi tišine prije svakog.", chatThink) { chatThink = it; brain.evoThink = it }
+            Hint("Internet pretražuje EVO kad Stevo zaključi da treba. Na \"što vidiš\" ili \"pogledaj ovo\" šalje sliku s kamere (kamera mora biti upaljena). Promjena modela ovdje mijenja ga i u EVO aplikaciji.")
+        }
+    }
+    if (!viaChat) AppCard {
+        CardTitle("Ollama na EVO-X2")
         OutlinedTextField(evoUrl, { evoUrl = it; brain.ollamaUrl = it; evoState = "" }, singleLine = true, label = { Text("Adresa") },
             placeholder = { Text("http://100.70.141.124:11434") }, modifier = Modifier.fillMaxWidth())
         ModelPicker("Model za razgovor", evoModel, evoModels) { evoModel = it; brain.ollamaModel = it }
@@ -656,8 +732,9 @@ private fun GeminiPage(brain: StevoBrain, local: LocalBrain, a: SettingsActions)
         SwitchRow("Glas s EVO-X2", "Ljepši glas (OmniVoice) za EVO-X2, Groq i model na mobitelu. Kad EVO-X2 ne odgovara, govori glasom mobitela.", evoVoice) {
             evoVoice = it; brain.evoVoice = it
         }
+        if (evoVoice && viaChat) Hint("Glas dolazi preko EVO Chata. Pali se sam na početku razgovora (oko pola minute); dotad govori glas mobitela.")
         if (evoVoice) {
-            OutlinedTextField(voiceUrl, { voiceUrl = it; brain.voiceUrl = it; voiceState = "" }, singleLine = true, label = { Text("Adresa glasa") },
+            if (!viaChat) OutlinedTextField(voiceUrl, { voiceUrl = it; brain.voiceUrl = it; voiceState = "" }, singleLine = true, label = { Text("Adresa glasa") },
                 placeholder = { Text("http://100.70.141.124:8002") }, modifier = Modifier.fillMaxWidth())
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedButton(onClick = { voiceState = "Stvaram rečenicu…"; local.testEvoVoice { voiceState = it } }) { Text("Isprobaj glas") }
